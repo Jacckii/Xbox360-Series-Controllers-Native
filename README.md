@@ -107,8 +107,7 @@ dashboard is up, *Wireless adapter: ready*.
 - Controllers that use the older (v1, RSA) security handshake don't pair yet. Series X|S
   controllers use the newer (v2, ECDH) handshake and work.
 - The headset's **microphone** is handed to the console as the first controller's voice device,
-  but hasn't been tested with a game or app that uses voice chat yet. Games that only take USB
-  microphones for singing (Rock Band 3, for one) don't use it.
+  but talking or singing through it hasn't been tested yet.
 - Chatpads aren't supported.
 
 ## ❓ FAQ
