@@ -85,7 +85,7 @@ enum gip_audio_control {
  * down to GIP_AUDIO_KEEP, which bounds the latency.
  */
 #define GIP_AUDIO_PER_PASS 3
-#define GIP_AUDIO_PREFILL 2
+#define GIP_AUDIO_PREFILL 4 /* 32 ms: two poll periods, 2 (16 ms) gave audible gaps in Rock Band */
 #define GIP_AUDIO_IDLE_MS (3 * GIP_AUDIO_INTERVAL_MS)
 #define GIP_AUDIO_MAX_QUEUED 16
 #define GIP_AUDIO_KEEP 4
