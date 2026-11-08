@@ -21,13 +21,19 @@
   xa.py led 0|1             test: send LED commands (1) or skip them (0); read at adapter start
   xa.py reg ADDR [VALUE]    debug: read (or write) an adapter register, e.g. reg 0x238
                             (add 0x40000000 for the CFG space, as MT_VEND_TYPE_CFG)
+  xa.py screenshot [FILE] [tiled|linear]
+                            save the screen as a PNG (default out/screenshot-<time>.png), and
+                            what the console sent next to it as .raw; the layout comes from
+                            the frame's format unless named
 
 XBOX=host[:port] is the console's address (required).
 """
 import os
+import re
 import struct
 import sys
 import time
+import zlib
 
 B = "\\"
 FOLDER = "Usb0:" + B + "Apps" + B + "xadapter"
@@ -103,8 +109,78 @@ class Xbdm:
         n = struct.unpack("<I", self.f.read(4))[0]
         return self.f.read(n)
 
+    def screenshot(self):
+        """(the frame's fields, its bytes): a 203 line, a line of fields, then the frame"""
+        self.s.sendall(b"screenshot\r\n")
+        st = self.f.readline().decode(errors="replace").strip()
+        if not st.startswith("203"):
+            raise SystemExit(f"screenshot: {st}")
+        line = self.f.readline().decode(errors="replace")
+        info = {k: int(v, 16) for k, v in re.findall(r"(\w+)=0x([0-9a-fA-F]+)", line)}
+        if "framebuffersize" not in info:
+            raise SystemExit(f"screenshot: unexpected answer: {line.strip()}")
+        return info, line.strip(), self.f.read(info["framebuffersize"])
+
     def modules(self):
         return [l.split()[0].split("=")[1].strip('"').lower() for l in self.cmd("modules")[1]]
+
+
+def tiled_offset(x, y, width):
+    """where texel (x, y) of a tiled 32-bit surface lies, in texels (XGAddress2DTiledOffset)"""
+    log_bpp = 2
+    macro = ((x >> 5) + (y >> 5) * (((width + 31) & ~31) >> 5)) << (log_bpp + 7)
+    micro = ((x & 7) + ((y & 6) << 2)) << log_bpp
+    off = macro + ((micro & ~15) << 1) + (micro & 15) + ((y & 8) << (3 + log_bpp)) + ((y & 1) << 4)
+    return (((off & ~511) << 3) + ((off & 448) << 2) + (off & 63) + ((y & 16) << 7) +
+            (((((y & 8) >> 2) + (x >> 3)) & 3) << 6)) >> log_bpp
+
+
+def frame_to_rgb(info, data, layout=None):
+    """(width, height, rows of RGB bytes) of a frame in 8:8:8:8; the format word holds the
+    texture format (low 6 bits) and whether it is tiled (bit 8). Texels arrive as B G R A,
+    whatever byte order the format names (seen with format 18280186). A frame is padded to
+    multiples of 32 texels (852 to 864): its real width follows from the screen's shape"""
+    w, h, fmt = info["width"], info["height"], info.get("format", 0)
+    if fmt & 0x3f != 6:
+        raise SystemExit(f"screenshot: format {fmt:08x} isn't 8:8:8:8 (the .raw file has the frame)")
+    tiled = layout == "tiled" if layout else bool(fmt & 0x100)
+    pitch = info.get("pitch") or w * 4
+    if info.get("sw") and info.get("sh"):
+        w = min(w, (h * info["sw"] // info["sh"]) & ~3)
+    rows = []
+    for y in range(h):
+        row = bytearray(3 * w)
+        for x in range(w):
+            at = 4 * tiled_offset(x, y, pitch // 4) if tiled else y * pitch + 4 * x
+            if at + 4 <= len(data):
+                row[3 * x:3 * x + 3] = data[at + 2], data[at + 1], data[at]
+        rows.append(bytes(row))
+    return w, h, rows
+
+
+def write_png(path, w, h, rows):
+    def chunk(tag, body):
+        return (struct.pack(">I", len(body)) + tag + body +
+                struct.pack(">I", zlib.crc32(tag + body)))
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+                chunk(b"IDAT", zlib.compress(b"".join(b"\0" + r for r in rows), 6)) +
+                chunk(b"IEND", b""))
+
+
+def screenshot(args):
+    layout = next((a for a in args if a in ("tiled", "linear")), None)
+    path = next((a for a in args if a not in ("tiled", "linear")), None)
+    if not path:
+        os.makedirs(OUT, exist_ok=True)
+        path = os.path.join(OUT, time.strftime("screenshot-%Y%m%d-%H%M%S.png"))
+    info, line, data = Xbdm().screenshot()
+    print(line)
+    open(os.path.splitext(path)[0] + ".raw", "wb").write(data)
+    if len(data) != info["framebuffersize"]:
+        raise SystemExit(f"screenshot: {len(data)} of {info['framebuffersize']} bytes arrived")
+    write_png(path, *frame_to_rgb(info, data, layout))
+    print(f"saved {path}")
 
 
 LAUNCH_INI = "Usb0:" + B + "launch.ini"
@@ -342,6 +418,8 @@ def main():
                 break
         else:
             print("no answer from the driver thread")
+    elif step == "screenshot":
+        screenshot(sys.argv[2:])
     elif step == "led":
         print(Xbdm().setu32(status_addr() + 200, 0 if int(sys.argv[2]) else 1))
     elif step in ("watch", "status"):
