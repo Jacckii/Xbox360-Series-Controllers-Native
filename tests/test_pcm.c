@@ -52,9 +52,9 @@ int main(void)
 	}
 	printf("%s %d values, %d mismatches\n", fails ? "FAIL" : "ok  ", n, fails);
 
-	/* downmix: front + 0.707 * (centre + surround), clipped */
-	int dm = pcm_downmix(1000, 0, 0) == 1000 && pcm_downmix(0, 1000, 0) == 707 &&
-		 pcm_downmix(0, 0, -1000) == -708 && pcm_downmix(30000, 30000, 30000) == 32767 &&
+	/* downmix: half of front + 0.707 * (centre + surround), clipped */
+	int dm = pcm_downmix(1000, 0, 0) == 500 && pcm_downmix(0, 1000, 0) == 355 &&
+		 pcm_downmix(0, 0, -1000) == -356 && pcm_downmix(30000, 30000, 30000) == 32767 &&
 		 pcm_downmix(-30000, -30000, -30000) == -32767;
 	printf("%s downmix\n", dm ? "ok  " : "FAIL");
 

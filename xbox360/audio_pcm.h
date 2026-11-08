@@ -36,10 +36,11 @@ static inline u32 pcm_24k_to_16k(const s16 *in, u32 n, s16 *out)
 	return o;
 }
 
-/* one side of a 5.1 to stereo downmix: front + 0.707 centre + 0.707 surround (ITU), clipped */
+/* one side of a 5.1 to stereo downmix: front + 0.707 centre + 0.707 surround (ITU), at half
+ * level, as at full level a loud mix (a crowd all around) clips and crackles; clipped */
 static inline s16 pcm_downmix(s16 front, s16 centre, s16 surround)
 {
-	s32 v = front + ((centre * 181) >> 8) + ((surround * 181) >> 8);
+	s32 v = (front * 128 + centre * 91 + surround * 91) >> 8;
 
 	if (v > 32767)
 		v = 32767;
