@@ -21,6 +21,8 @@
   xa.py led 0|1             test: send LED commands (1) or skip them (0); read at adapter start
   xa.py reg ADDR [VALUE]    debug: read (or write) an adapter register, e.g. reg 0x238
                             (add 0x40000000 for the CFG space, as MT_VEND_TYPE_CFG)
+  xa.py cpu N               move the driver thread to hw thread N (0-5; it starts on 3). Not
+                            1 while a title runs: its main thread keeps it, ours never runs again
   xa.py screenshot [FILE] [tiled|linear]
                             save the screen as a PNG (default out/screenshot-<time>.png), and
                             what the console sent next to it as .raw; the layout comes from
@@ -43,7 +45,7 @@ STATES = {1: "started", 2: "resolve failed", 3: "kernel code mismatch", 4: "wait
           5: "adapter added", 6: "firmware upload", 7: "re-enumerating", 8: "radio init",
           9: "running", 10: "adapter removed", 11: "failed", 12: "firmware file missing",
           13: "released to the next build"}
-OFF_RESET_NODE, OFF_RELEASE = 68, 224  # struct xa_status offsets (xa_plugin.c)
+OFF_RESET_NODE, OFF_RELEASE, OFF_CPU = 68, 224, 228  # struct xa_status offsets (xa_plugin.c)
 BUTTONS = [(1 << 2, "Menu"), (1 << 3, "View"), (1 << 4, "A"), (1 << 5, "B"), (1 << 6, "X"),
            (1 << 7, "Y"), (1 << 8, "Up"), (1 << 9, "Down"), (1 << 10, "Left"), (1 << 11, "Right"),
            (1 << 12, "LB"), (1 << 13, "RB"), (1 << 14, "LS"), (1 << 15, "RS")]
@@ -418,6 +420,10 @@ def main():
                 break
         else:
             print("no answer from the driver thread")
+    elif step == "cpu":
+        if sys.argv[2:3] not in ([str(n)] for n in range(6)):
+            raise SystemExit("usage: xa.py cpu 0..5")
+        print(Xbdm().setu32(status_addr() + OFF_CPU, int(sys.argv[2]) + 1))
     elif step == "screenshot":
         screenshot(sys.argv[2:])
     elif step == "led":

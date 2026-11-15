@@ -59,15 +59,18 @@ struct ldr_entry {
 	const u16 *full_name;
 };
 
-/* ExCreateThread: system thread, pinned to hw thread 2 (affinity mask in the top byte) */
-#define THREAD_FLAGS (0x2 | (1u << 2) << 24)
+/* ExCreateThread: system thread, pinned to hw thread 3 (affinity mask in the top byte).
+ * On hw thread 2 (Usbd's DPC processor) a title's workers held it up for up to 50 ms in
+ * Rock Band's menus, a gap the headset hears; on 3 and 5 it kept its 17 ms period. Hw
+ * thread 1 is the title's main thread: there it never ran again (xa.py cpu N tries one). */
+#define THREAD_FLAGS (0x2 | (1u << 3) << 24)
 #define THREAD_STACK 0x10000
-/* The driver thread's priority. Hw thread 2 is also Usbd's DPC processor and home to a
- * XAM worker-pool thread (priority 6) and the title's workers. At the default 5 the
- * driver thread starved whenever the guide opened (that XAM worker kept the processor
- * busy): no input, the controller dropped, and the guide waited on it. A system-process
- * thread may only go up to 9 (17559 clamps the base to 2..9), which is above that worker.
- * It still only runs in short bursts (2 ms sleeps, drain_rx capped). */
+/* The driver thread's priority. On hw thread 2 it shared the processor with a XAM
+ * worker-pool thread (priority 6): at the default 5 the driver thread starved whenever
+ * the guide opened (that worker kept the processor busy): no input, the controller
+ * dropped, and the guide waited on it. A system-process thread may only go up to 9
+ * (17559 clamps the base to 2..9), which is above that worker. It still only runs in
+ * short bursts (2 ms sleeps, drain_rx capped). */
 #define THREAD_PRIORITY 9
 /* KTHREAD fields (kernel 17559, KeSetBasePriorityThread): current priority, and the
  * process base / lowest / highest base priority the increment is clamped to */
@@ -190,6 +193,9 @@ struct xa_status {
 	 * device: the next build resets it, Usbd calls our remove (on its DPC), and the
 	 * adapter re-enumerates into the new driver. State becomes XA_RELEASED, node stays. */
 	volatile u32 cmd_release;
+	/* xbdm writes a hw thread + 1: move the driver thread there (xa.py cpu N), to find
+	 * one where the title's work doesn't hold it up */
+	volatile u32 cmd_cpu;
 };
 
 __attribute__((used)) struct xa_status g_xa = {
@@ -678,6 +684,8 @@ static void do_release(void)
 		xa_sleep_ms(1000);
 }
 
+static u8 *current_kthread(void);
+
 static void service_commands(void)
 {
 	u32 node = g_xa.cmd_reset_node;
@@ -717,6 +725,17 @@ static void service_commands(void)
 		}
 		BARRIER();
 		g_xa.reg_op = 0;
+	}
+	if (g_xa.cmd_cpu) {
+		u32 cpu = g_xa.cmd_cpu - 1, previous = 0;
+		long st;
+
+		g_xa.cmd_cpu = 0;
+		if (cpu < 6) {
+			st = KeSetAffinityThread(current_kthread(), 1u << cpu, &previous);
+			xa_log("xa: driver thread on hw thread %u (affinity was %02x, status %08x)\n",
+			       cpu, previous, (u32)st);
+		}
 	}
 	if (g_xa.cmd_step) {
 		g_xa.cmd_step = 0;
