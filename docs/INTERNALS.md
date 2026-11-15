@@ -102,13 +102,19 @@ declared 32-bit so that the text and context land in r6 and r7, as XAM expects.
 
 ## Threads and priorities
 
-The driver thread is a system thread pinned to hardware thread 2 (the affinity mask is the top
+The driver thread is a system thread pinned to hardware thread 3 (the affinity mask is the top
 byte of `ExCreateThread`'s flags; without one, a system thread created from a DLL's entry point
-is never scheduled). Hardware thread 2 also runs Usbd's DPCs and a XAM worker thread at
-priority 6, which is busy while the guide is open. At the default priority of 5 the driver
-thread would starve whenever the guide is open, so the thread raises itself to 9 with
-`KeSetBasePriorityThread` (ordinal 153); 9 is the maximum for the system process. Its work is
-short bursts between 2 ms sleeps, and at most 64 received frames are handled per pass.
+is never scheduled). It raises itself to priority 9 with `KeSetBasePriorityThread` (ordinal
+153); 9 is the maximum for the system process. Its work is short bursts between 2 ms sleeps,
+and at most 64 received frames are handled per pass.
+
+It used to run on hardware thread 2, which also runs Usbd's DPCs and a XAM worker thread at
+priority 6 that is busy while the guide is open (at the default priority of 5 the driver
+thread starved then). There a title's own threads still held it up for up to 50 ms in Rock
+Band's menus, long enough for the headset to run dry; on hardware threads 3 and 5 it kept its
+17 ms period, and 0, 3, 4 and 5 sounded alike. Hardware thread 1 is the title's main thread: moved there, the driver thread was
+never scheduled again. `xa.py cpu N` moves it at run time (`KeSetAffinityThread`, ordinal
+151) to try others.
 
 ## Toolchain constraints
 
