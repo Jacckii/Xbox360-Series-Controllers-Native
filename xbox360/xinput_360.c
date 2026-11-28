@@ -10,6 +10,9 @@
 
 /* ordinals */
 #define ORD_XInputdReadState 486          /* xboxkrnl.exe */
+#define ORD_XInputdGetDeviceInfo 492      /* xboxkrnl.exe (0x800f6d50 on 17559) */
+#define ORD_XInputdPowerDownDevice 609    /* xboxkrnl.exe (0x800f6f00 on 17559) */
+#define ORD_XInputdGuideCallback 632      /* xboxkrnl.exe (0x8012bb88 on 17559) */
 #define ORD_XamInputGetCapabilitiesEx 685 /* xam.xex */
 #define ORD_XamInputSetState 402          /* xam.xex */
 
@@ -19,13 +22,14 @@
 static const u32 XAM_BIND_SIG[2] = { 0x7c8b2378, 0x7ca42b78 };
 
 /* The kernel's table of XAM input callbacks (kernel 17559): XAM registers them at boot.
- * +0x0c is the Guide button, +0x10 XamUserBindDeviceCallback. The console's own
- * wireless driver (WgcWirelessOnPacketIn) calls the Guide entry, through 0x8012BB88,
- * with (device context, 0, 0) when Guide is released after a short press, from Usbd's
- * DPC. So it only queues the work and is safe from any context, unlike
- * XamInputSendXenonButtonPress, which opens the guide synchronously and can block its caller. */
+ * +0x0c is the Guide button, +0x10 XamUserBindDeviceCallback. The console's own wireless
+ * driver (WgcWirelessOnPacketIn) calls the Guide entry through kernel ord 632
+ * (0x8012BB88), which loads cb[3] live and returns 0xC000007A when XAM has cleared it
+ * (e.g. while the power menu is open), with (device context, 0, action) (0 = short press,
+ * 1 = 2 s hold). Calling ord 632 directly respects XAM's cb[3] == 0 suppression and
+ * avoids caching NULL if cb[3] is cleared at init; the table check stays as fallback/log. */
 #define K_XAM_INPUT_CALLBACKS 0x80189ea0
-#define GUIDE_LONG_PRESS_MS 2000 /* held longer: the console's own power-menu path, not ours */
+#define GUIDE_LONG_PRESS_MS 2000 /* held this long: open the console's power menu (action=1) */
 #define GUIDE_DEBOUNCE_MS 700    /* the controller repeats its Guide message: one press, one call */
 
 /* After a Guide press, XAM's follow-up work blocked our driver thread in a kernel wait,
@@ -36,7 +40,7 @@ static const u32 XAM_BIND_SIG[2] = { 0x7c8b2378, 0x7ca42b78 };
 #define XAM_THREAD_FLAGS (0x2 | (1u << 4) << 24)
 #define XAM_THREAD_STACK 0x4000
 #define XAM_QUEUE 16 /* requests: driver thread -> XAM thread (single producer/consumer) */
-enum { REQ_BIND = 1, REQ_UNBIND, REQ_GUIDE, REQ_NOTIFY };
+enum { REQ_BIND = 1, REQ_UNBIND, REQ_GUIDE, REQ_GUIDE_HOLD, REQ_NOTIFY };
 
 /* On-screen notifications (XNotifyQueueUI, xam ord 656 in every XAM version hiddriver360 supports).
  * Its prototype is (type, user index, u64 areas, text, context): the u64 is the third
@@ -94,32 +98,43 @@ struct xpad {
 	struct xinput_gamepad state; /* written by the driver thread, read by the hook */
 	u64 guide_down_ms;           /* driver thread: when Guide went down, 0 = up */
 	u64 guide_sent_ms;           /* driver thread: when we last asked for the guide */
+	u8 guide_long_sent;          /* driver thread: power-menu hold sent for this press */
 	volatile u32 rumble_pending; /* XamInputSetState -> driver thread */
 	volatile u8 rumble_left, rumble_right;
+	volatile u32 power_off_pending; /* ord 609 hook -> driver thread */
 };
 
 static struct xpad g_xpad[4];
 
 /* Debug switches, writable over xbdm (addresses: llvm-nm out/xa.exe): a per-hook enable bit
  * (1 = our behaviour, 0 = pass through) and call counters, to narrow a problem down to one
- * hook without rebuilding. The enable bits (read, caps, set) also decide which hooks
- * xa_xinput_init installs: build.sh installs all three by default (XA_HOOKS=read for input
- * only); without its defines, only the input hook. */
+ * hook without rebuilding. The enable bits (read, caps, set, info, power) also decide which
+ * hooks xa_xinput_init installs: build.sh installs all five by default (XA_HOOKS=read for
+ * input only); without its defines, only the input hook. */
 #ifndef XA_HOOK_CAPS
 #define XA_HOOK_CAPS 0
 #endif
 #ifndef XA_HOOK_SET
 #define XA_HOOK_SET 0
 #endif
-__attribute__((used)) volatile u32 xa_xi_on[3] = { 1, XA_HOOK_CAPS, XA_HOOK_SET };
-__attribute__((used)) volatile u32 xa_xi_calls[3];                  /* read, caps, set */
+#ifndef XA_HOOK_INFO
+#define XA_HOOK_INFO 0
+#endif
+#ifndef XA_HOOK_POWER
+#define XA_HOOK_POWER 0
+#endif
+__attribute__((used)) volatile u32 xa_xi_on[5] = {
+	1, XA_HOOK_CAPS, XA_HOOK_SET, XA_HOOK_INFO, XA_HOOK_POWER
+};
+__attribute__((used)) volatile u32 xa_xi_calls[5];                  /* read, caps, set, info, power */
 __attribute__((used)) volatile u32 xa_xi_read_ctx[4];              /* distinct read contexts seen */
 __attribute__((used)) volatile u32 xa_guide = 1;                   /* 0 = Guide does nothing */
 
 /* resolved kernel/XAM functions */
 static int (*pXamUserBind)(u32 controller_id, u32 context, u8 category, int disconnect,
 			   u8 *user_index);
-static void (*pGuideCallback)(u32 context, u32 zero1, u32 zero2);
+static long (*pGuideDispatch)(u32 context, u32 zero1, u32 action); /* krnl ord 632 */
+static void (*pGuideCallback)(u32 context, u32 zero1, u32 action); /* table fallback */
 static void (*pXNotifyQueueUI)(u32 type, u32 user, u32 areas, const u16 *text, void *context);
 static volatile u32 xam_queue[XAM_QUEUE]; /* (request << 8) | slot */
 static volatile u32 xam_head, xam_tail;
@@ -129,14 +144,18 @@ static volatile u32 xam_stop, xam_running;
 typedef long (*read_state_t)(u32 ctx, u32 *packet, struct xinput_gamepad *out, int *unk);
 typedef u32 (*caps_t)(u32 unk, u32 user, u32 flags, void *caps);
 typedef u32 (*set_state_t)(u32 user, u32 flags, void *state, u8 amp, u8 freq, u8 off);
+typedef long (*dev_info_t)(u32 ctx, u32 flag, u32 *out, u32 *pending);
+typedef long (*power_down_t)(u32 ctx);
 
-static struct detour d_read, d_caps, d_set;
+static struct detour d_read, d_caps, d_set, d_info, d_power;
 
 /* thunks (thunks.s) */
 u32 XaXamThread(void *context);
 long XaReadStateHook(u32 ctx, u32 *packet, struct xinput_gamepad *out, int *unk);
 u32 XaCapsHook(u32 unk, u32 user, u32 flags, void *caps);
 u32 XaSetStateHook(u32 user, u32 flags, void *state, u8 amp, u8 freq, u8 off);
+long XaDevInfoHook(u32 ctx, u32 flag, u32 *out, u32 *pending);
+long XaPowerDownHook(u32 ctx);
 
 #define HOOK __attribute__((used, noinline))
 
@@ -228,12 +247,47 @@ HOOK u32 XaSetStateHookC(u32 user, u32 flags, void *state, u8 amp, u8 freq, u8 o
 	return ERROR_SUCCESS;
 }
 
+HOOK long XaDevInfoHookC(u32 ctx, u32 flag, u32 *out, u32 *pending)
+{
+	struct xpad *p = (ctx >= CONTEXT_BASE && ctx < CONTEXT_BASE + 4) ? pad_by_context(ctx)
+									 : NULL;
+
+	xa_xi_calls[3]++;
+	if (!p || !xa_xi_on[3])
+		return ((dev_info_t)d_info.trampoline)(ctx, flag, out, pending);
+	if (pending)
+		*pending = 0;
+	if (out) {
+		memset(out, 0, 7 * sizeof(u32));
+		out[2] = 3; /* battery level: full */
+		/* 0x10000000 = wireless (3-button menu); else 0x20000000 (console-only) */
+		out[3] = (d_power.target && xa_xi_on[4]) ? 0x10000000 : 0x20000000;
+		out[4] = (u32)(p - g_xpad);
+	}
+	return 0;
+}
+
+HOOK long XaPowerDownHookC(u32 ctx)
+{
+	struct xpad *p = (ctx >= CONTEXT_BASE && ctx < CONTEXT_BASE + 4) ? pad_by_context(ctx)
+									 : NULL;
+
+	xa_xi_calls[4]++;
+	if (!p || !xa_xi_on[4])
+		return ((power_down_t)d_power.trampoline)(ctx);
+	/* defer USB/GIP work to the driver thread, as XaSetStateHookC does for rumble */
+	p->power_off_pending = 1;
+	BARRIER();
+	return 0;
+}
+
 /* ---- interface ------------------------------------------------------------------------- */
 
 int xa_xinput_init(void)
 {
 	HANDLE krnl, xam;
-	void *read_state = 0, *caps = 0, *set_state = 0;
+	void *read_state = 0, *caps = 0, *set_state = 0, *dev_info = 0, *power_down = 0;
+	void *guide_dispatch = 0;
 	u32 *bind = (u32 *)ADDR_XamUserBind;
 	int err = 0;
 
@@ -243,6 +297,9 @@ int xa_xinput_init(void)
 		return -XA_ENODEV;
 	}
 	XexGetProcedureAddress(krnl, ORD_XInputdReadState, &read_state);
+	XexGetProcedureAddress(krnl, ORD_XInputdGetDeviceInfo, &dev_info);
+	XexGetProcedureAddress(krnl, ORD_XInputdPowerDownDevice, &power_down);
+	XexGetProcedureAddress(krnl, ORD_XInputdGuideCallback, &guide_dispatch);
 	XexGetProcedureAddress(xam, ORD_XamInputGetCapabilitiesEx, &caps);
 	XexGetProcedureAddress(xam, ORD_XamInputSetState, &set_state);
 	XexGetProcedureAddress(xam, ORD_XNotifyQueueUI, (void *)&pXNotifyQueueUI); /* optional */
@@ -251,6 +308,14 @@ int xa_xinput_init(void)
 		       (u32)set_state);
 		return -XA_ENODEV;
 	}
+	if (xa_xi_on[3] && !dev_info) {
+		xa_log("xinput: ord %d not resolved, skipping hook\n", ORD_XInputdGetDeviceInfo);
+		xa_xi_on[3] = 0;
+	}
+	if (xa_xi_on[4] && !power_down) {
+		xa_log("xinput: ord %d not resolved, skipping hook\n", ORD_XInputdPowerDownDevice);
+		xa_xi_on[4] = 0;
+	}
 	if (bind[0] != XAM_BIND_SIG[0] || bind[1] != XAM_BIND_SIG[1]) {
 		xa_log("xinput: XamUserBindDeviceCallback signature mismatch at %08x (%08x %08x)\n",
 		       (u32)bind, bind[0], bind[1]);
@@ -258,13 +323,15 @@ int xa_xinput_init(void)
 	}
 	pXamUserBind = (void *)bind;
 
-	/* the Guide entry, if the table is the one we know (its bind entry is ours) */
+	/* prefer kernel ord 632 (reads cb[3] live); keep the table check as fallback/log */
+	pGuideDispatch = guide_dispatch;
 	{
 		u32 *cb = (u32 *)K_XAM_INPUT_CALLBACKS;
 
-		if (cb[4] == ADDR_XamUserBind && (cb[3] >> 24) == 0x81)
+		if (!pGuideDispatch && cb[4] == ADDR_XamUserBind && (cb[3] >> 24) == 0x81)
 			pGuideCallback = (void *)cb[3];
-		xa_log("xinput: guide callback %08x (bind entry %08x)\n", cb[3], cb[4]);
+		xa_log("xinput: guide ord %d=%08x cb[3]=%08x (bind entry %08x)\n",
+		       ORD_XInputdGuideCallback, (u32)guide_dispatch, cb[3], cb[4]);
 	}
 
 	/* the XAM thread makes every XAM call from here on */
@@ -282,9 +349,18 @@ int xa_xinput_init(void)
 		err = detour_install(&d_caps, "XamInputGetCapabilitiesEx", caps, (void *)XaCapsHook);
 	if (!err && xa_xi_on[2])
 		err = detour_install(&d_set, "XamInputSetState", set_state, (void *)XaSetStateHook);
-	xa_log("xinput: installed read=%d caps=%d set=%d\n", xa_xi_on[0], xa_xi_on[1], xa_xi_on[2]);
+	if (!err && xa_xi_on[3])
+		err = detour_install(&d_info, "XInputdGetDeviceInfo", dev_info,
+				     (void *)XaDevInfoHook);
+	if (!err && xa_xi_on[4])
+		err = detour_install(&d_power, "XInputdPowerDownDevice", power_down,
+				     (void *)XaPowerDownHook);
+	xa_log("xinput: installed read=%d caps=%d set=%d info=%d power=%d\n", xa_xi_on[0],
+	       xa_xi_on[1], xa_xi_on[2], xa_xi_on[3], xa_xi_on[4]);
 	if (err) {
 		/* leave no half-patched kernel behind */
+		detour_remove(&d_power);
+		detour_remove(&d_info);
 		detour_remove(&d_set);
 		detour_remove(&d_caps);
 		detour_remove(&d_read);
@@ -299,7 +375,7 @@ void xa_xinput_shutdown(void)
 {
 	/* stop our hook logic first, then let any in-flight hook call drain before we restore
 	 * the original bytes (a thread caught mid-trampoline as it's rewritten would crash) */
-	xa_xi_on[0] = xa_xi_on[1] = xa_xi_on[2] = 0;
+	xa_xi_on[0] = xa_xi_on[1] = xa_xi_on[2] = xa_xi_on[3] = xa_xi_on[4] = 0;
 	xam_stop = 1;
 	BARRIER();
 	for (int i = 0; i < 4; i++)
@@ -309,6 +385,8 @@ void xa_xinput_shutdown(void)
 		xa_sleep_ms(20);
 	if (xam_running)
 		xa_log("xinput: XAM thread still busy in XAM\n");
+	detour_remove(&d_power);
+	detour_remove(&d_info);
 	detour_remove(&d_set);
 	detour_remove(&d_caps);
 	detour_remove(&d_read);
@@ -355,6 +433,9 @@ void xa_xinput_unbind(int slot)
 	if (!p->active)
 		return;
 	p->active = 0; /* the read hook stops serving it now; XAM hears it on the XAM thread */
+	p->power_off_pending = 0;
+	p->guide_down_ms = 0;
+	p->guide_long_sent = 0;
 	BARRIER();
 	xam_request(REQ_UNBIND, slot);
 }
@@ -401,6 +482,14 @@ static void do_notify(int msg)
 	xa_log("xinput: notified \"%s\"\n", s);
 }
 
+static void do_guide(int slot, u32 action)
+{
+	if (pGuideDispatch)
+		pGuideDispatch(CONTEXT_BASE + slot, 0, action);
+	else if (pGuideCallback)
+		pGuideCallback(CONTEXT_BASE + slot, 0, action);
+}
+
 /* the XAM thread: runs the driver thread's requests in order */
 HOOK u32 XaXamThreadC(void *context)
 {
@@ -418,8 +507,10 @@ HOOK u32 XaXamThreadC(void *context)
 				do_bind(slot);
 			else if (r >> 8 == REQ_UNBIND)
 				do_unbind(slot);
-			else if (r >> 8 == REQ_GUIDE && pGuideCallback)
-				pGuideCallback(CONTEXT_BASE + slot, 0, 0);
+			else if (r >> 8 == REQ_GUIDE)
+				do_guide(slot, 0);
+			else if (r >> 8 == REQ_GUIDE_HOLD)
+				do_guide(slot, 1);
 			else if (r >> 8 == REQ_NOTIFY)
 				do_notify((int)(r & 0xff));
 		}
@@ -429,6 +520,26 @@ HOOK u32 XaXamThreadC(void *context)
 	BARRIER();
 	ExTerminateThread(0);
 	return 0;
+}
+
+static void check_guide_hold(int slot, u64 now)
+{
+	struct xpad *p = &g_xpad[slot];
+
+	if (!p->active || !p->guide_down_ms || p->guide_long_sent)
+		return;
+	if (now < p->guide_down_ms) {
+		p->guide_down_ms = now ? now : 1;
+		return;
+	}
+	if (now - p->guide_down_ms < GUIDE_LONG_PRESS_MS)
+		return;
+	p->guide_long_sent = 1;
+	if (xa_guide && (pGuideDispatch || pGuideCallback)) {
+		p->guide_sent_ms = now;
+		xa_log("xinput: pad %d guide hold\n", slot);
+		xam_request(REQ_GUIDE_HOLD, slot);
+	}
 }
 
 void xa_xinput_update(int slot, const struct gip_gamepad_state *s)
@@ -466,20 +577,42 @@ void xa_xinput_update(int slot, const struct gip_gamepad_state *s)
 	p->state = g;
 	BARRIER();
 
-	/* Guide: on release after a short press, like the console's own wireless driver */
+	/* Guide: held >= 2 s opens the power menu; release before that opens the Guide */
 	if (s->guide) {
-		if (!p->guide_down_ms)
-			p->guide_down_ms = xa_now_ms();
+		u64 now = xa_now_ms();
+
+		if (!p->guide_down_ms) {
+			p->guide_down_ms = now ? now : 1;
+			p->guide_long_sent = 0;
+		}
+		check_guide_hold(slot, now);
 	} else if (p->guide_down_ms) {
-		u64 held = xa_now_ms() - p->guide_down_ms;
+		u64 now = xa_now_ms();
+		u64 held = now >= p->guide_down_ms ? now - p->guide_down_ms : 0;
+		u8 long_sent = p->guide_long_sent;
 
 		p->guide_down_ms = 0;
-		if (held < GUIDE_LONG_PRESS_MS && xa_guide && pGuideCallback &&
-		    xa_now_ms() - p->guide_sent_ms >= GUIDE_DEBOUNCE_MS) {
-			p->guide_sent_ms = xa_now_ms();
+		p->guide_long_sent = 0;
+		if (!long_sent && held < GUIDE_LONG_PRESS_MS && xa_guide &&
+		    (pGuideDispatch || pGuideCallback) &&
+		    now - p->guide_sent_ms >= GUIDE_DEBOUNCE_MS) {
+			p->guide_sent_ms = now;
 			xa_log("xinput: pad %d guide\n", slot);
 			xam_request(REQ_GUIDE, slot);
 		}
+	}
+}
+
+void xa_xinput_poll(void)
+{
+	u64 now = 0;
+
+	for (int i = 0; i < 4; i++) {
+		if (!g_xpad[i].active || !g_xpad[i].guide_down_ms || g_xpad[i].guide_long_sent)
+			continue;
+		if (!now)
+			now = xa_now_ms();
+		check_guide_hold(i, now);
 	}
 }
 
@@ -493,5 +626,17 @@ bool xa_xinput_take_rumble(int slot, u8 *left, u8 *right)
 	BARRIER();
 	*left = p->rumble_left;
 	*right = p->rumble_right;
+	return true;
+}
+
+bool xa_xinput_take_power_off(int slot)
+{
+	struct xpad *p = &g_xpad[slot];
+
+	if (!p->active || !p->power_off_pending)
+		return false;
+	p->power_off_pending = 0;
+	BARRIER();
+	xa_log("xinput: pad %d power off\n", slot);
 	return true;
 }

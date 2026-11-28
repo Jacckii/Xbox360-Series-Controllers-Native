@@ -21,12 +21,18 @@ DLL_LINK="-Wl,/entry:DllMain,/align:0x1000"
 # the ppc32 ABI's variadic prologue spills f1-f8 unconditionally (stfd) in every printf-
 # style function. check_xex.py fails the build on any FP instruction.
 CFLAGS_DLL="-fno-zero-initialized-in-bss -msoft-float"
-# XA_HOOKS picks the installed XInput hooks (default: read,caps,set; "read" = input only)
-case "${XA_HOOKS:-read,caps,set}" in
+# XA_HOOKS picks the installed XInput hooks (default: read,caps,set,info,power; "read" = input only)
+case "${XA_HOOKS:-read,caps,set,info,power}" in
     *caps*) CFLAGS_DLL="$CFLAGS_DLL -DXA_HOOK_CAPS=1" ;;
 esac
-case "${XA_HOOKS:-read,caps,set}" in
+case "${XA_HOOKS:-read,caps,set,info,power}" in
     *set*) CFLAGS_DLL="$CFLAGS_DLL -DXA_HOOK_SET=1" ;;
+esac
+case "${XA_HOOKS:-read,caps,set,info,power}" in
+    *info*) CFLAGS_DLL="$CFLAGS_DLL -DXA_HOOK_INFO=1" ;;
+esac
+case "${XA_HOOKS:-read,caps,set,info,power}" in
+    *power*) CFLAGS_DLL="$CFLAGS_DLL -DXA_HOOK_POWER=1" ;;
 esac
 
 # XA_SLOT=n: build the plugin as out/xa<n>.xex at its own base, and the loader for it, so

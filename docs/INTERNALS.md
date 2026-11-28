@@ -82,12 +82,20 @@ This follows hiddriver360's route:
 
 - Each controller is bound as a virtual device with `XamUserBindDeviceCallback`
   (`0x816D9060`, not exported; its prologue is checked before use), which assigns a user index.
-- Three functions are hooked: `XInputdReadState` (kernel 486) serves the controller state,
+- `XInputdReadState` (kernel 486) serves the controller state,
   `XamInputGetCapabilitiesEx` (xam 685) reports a standard gamepad, and `XamInputSetState`
   (xam 402) forwards rumble to the controller.
 - The Guide button goes through XAM's registered Guide callback (the entry next to
   `XamUserBindDeviceCallback` in the kernel's table at `0x80189EA0`), the way the console's
-  own wireless driver reports it. It fires on release after a short press.
+  own wireless driver reports it. It fires on release after a short press. After a 2 s hold,
+  the plugin calls the kernel's ordinal 632 wrapper (`0x8012BB88`) with `(context, 0, 1)`,
+  as the stock wired and wireless drivers do, and suppresses the short press on release.
+  Both presses go through the wrapper, which respects XAM clearing the callback while the
+  power menu is open. XAM's power-menu path asks `XInputdGetDeviceInfo` (kernel 492,
+  `0x800F6D50`) for device info; a hook answers for the plugin's active contexts so the menu
+  can open. `XInputdPowerDownDevice` (kernel 609, `0x800F6F00`) is also hooked: **Turn off
+  controller** queues a GIP power-off command for the driver thread to send. Other contexts
+  pass through to the original functions.
 - Every XAM call (bind, unbind, Guide, notifications) runs on a dedicated thread, never on the
   driver thread.
 

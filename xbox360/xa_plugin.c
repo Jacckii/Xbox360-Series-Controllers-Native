@@ -828,6 +828,7 @@ static void run_adapter(const u8 *fw, u32 fw_len)
 	while (!g_usb.gone && !g_usb.broken && !g_release) {
 		drain_rx();
 		xa_dongle_poll(&g_dongle);
+		xa_xinput_poll();
 		for (int i = 0; i < XA_DONGLE_MAX_CLIENTS; i++) {
 			struct gip_client *gc = g_dongle.clients[i] ? g_dongle.clients[i]->priv : NULL;
 			struct xa_pad *p;
@@ -835,10 +836,21 @@ static void run_adapter(const u8 *fw, u32 fw_len)
 
 			if (!gc)
 				continue;
-			/* a rumble the console asked for, forwarded to the controller */
+			/* console requests (rumble, power off), forwarded to the controller */
 			p = gc->user;
-			if (p && xa_xinput_take_rumble((int)(p - g_xa.pads), &left, &right))
-				gip_set_rumble(gc, left, right, left, right);
+			if (p) {
+				int slot = (int)(p - g_xa.pads);
+
+				if (xa_xinput_take_rumble(slot, &left, &right))
+					gip_set_rumble(gc, left, right, left, right);
+				if (xa_xinput_take_power_off(slot)) {
+					int perr = gip_power_off(gc);
+
+					if (perr)
+						xa_log("pad %d: power off failed: %d\n", slot,
+						       perr);
+				}
+			}
 			gip_poll(gc);
 		}
 		service_commands();

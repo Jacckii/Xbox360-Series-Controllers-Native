@@ -30,7 +30,8 @@ flowchart LR
 ## ✨ Features
 
 - 🎮 **Up to four Series X|S controllers** at once, as standard XInput controllers.
-- 📳 **Rumble**, all buttons, triggers and sticks, and the **Guide button** (opens the guide).
+- 📳 **Rumble**, all buttons, triggers and sticks, and the **Guide button** (tap to open the guide;
+  hold for about 2 seconds for the power menu: **Turn off console / Turn off controller**).
 - 🔌 **Loads at boot** as a `launch.ini` plugin and picks up an adapter that's already plugged
   in. No replugging.
 - 🔁 Paired controllers **reconnect by themselves** whenever they're switched on.
@@ -96,8 +97,9 @@ dashboard is up, *Wireless adapter: ready*.
   **pair button on the adapter** to open another 60-second window, then hold the pair button
   on the controller until its logo flashes quickly.
 - A paired controller connects by itself when it's switched on; it doesn't need pairing mode.
-- Each controller gets the next free player slot. The Guide button opens the guide, and games
-  can use rumble as on a 360 controller.
+- Each controller gets the next free player slot. Tap Guide to open the guide, or hold it for
+  about 2 seconds for the power menu (**Turn off console / Turn off controller**). Games can
+  use rumble as on a 360 controller.
 
 ## ⚠️ Limitations
 
