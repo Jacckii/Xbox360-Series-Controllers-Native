@@ -92,3 +92,6 @@ void gip_set_rumble(struct gip_client *gc, u8 left, u8 right, u8 trigger_left,
 
 /* timers (rumble pacing); call every few milliseconds */
 void gip_poll(struct gip_client *gc);
+
+/* ask the controller to turn itself off (GIP_CMD_POWER, GIP_PWR_OFF) */
+int gip_power_off(struct gip_client *gc);

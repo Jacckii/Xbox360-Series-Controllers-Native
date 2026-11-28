@@ -44,6 +44,8 @@
     NV64_THUNK XaReadStateHook, XaReadStateHookC
     NV64_THUNK XaCapsHook, XaCapsHookC
     NV64_THUNK XaSetStateHook, XaSetStateHookC
+    NV64_THUNK XaDevInfoHook, XaDevInfoHookC
+    NV64_THUNK XaPowerDownHook, XaPowerDownHookC
     NV64_THUNK XaXamThread, XaXamThreadC
 
 # xa_kcall9(args, fn): calls kernel function fn with the nine u32 arguments at args.

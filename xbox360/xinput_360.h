@@ -33,9 +33,15 @@ void xa_xinput_unbind(int slot);
 /* store a pad's current state, translated to XInput (called from the driver thread) */
 void xa_xinput_update(int slot, const struct gip_gamepad_state *s);
 
+/* periodic tick (Guide hold timer when the controller is idle); driver thread */
+void xa_xinput_poll(void);
+
 /* a rumble asked for by the console since the last call; false = none.
  * left/right are 0..100 (gip_set_rumble's scale). */
 bool xa_xinput_take_rumble(int slot, u8 *left, u8 *right);
+
+/* true once when the console's power menu asks to turn off pad `slot` */
+bool xa_xinput_take_power_off(int slot);
 
 /* on-screen notifications, shown by the XAM thread; "starting" is shown when it starts */
 enum {
