@@ -19,6 +19,7 @@
 #include "../core/gip.h"
 #include "../core/platform.h"
 #include "platform_360.h"
+#include "power_down.h"
 #include "xinput_360.h"
 
 #define BARRIER() __asm__ __volatile__("lwsync" ::: "memory")
@@ -59,7 +60,8 @@ struct ldr_entry {
 };
 
 /* ExCreateThread: system thread, pinned to hw thread 2 (affinity mask in the top byte) */
-#define THREAD_FLAGS (0x2 | (1u << 2) << 24)
+#define DRIVER_PROCESSOR 2
+#define THREAD_FLAGS (0x2 | (1u << DRIVER_PROCESSOR) << 24)
 #define THREAD_STACK 0x10000
 /* The driver thread's priority. Hw thread 2 is also Usbd's DPC processor and home to a
  * XAM worker-pool thread (priority 6) and the title's workers. At the default 5 the
@@ -82,6 +84,10 @@ struct ldr_entry {
 #define K_DRIVER_LIST 0x801A8048    /* LIST_ENTRY head walked by UsbdSelectClassDriver */
 #define K_USBD_TIMER_DPC 0x801721D0 /* Usbd's own DPC: byte 3 = target processor + 1 */
 #define K_WGC_DRIVER 0x80172598     /* the console's wireless (FF/5D/81) driver entry */
+#define K_POWER_DOWN_DPC 0x801705B0 /* early HAL power-down callback runs on processor 0 */
+#define K_XAM_POWER_DOWN_CALLBACK 0x801A55D0 /* registered by HAL export 701 on 17559 */
+#define XAM_POWER_DOWN 0x816B13B8
+#define ORD_HalRegisterXamPowerDownCallback 701
 /* kernel 17559 list of USB devices no driver claimed: 20 entries, {node, mask} stride 8
  * (from UsbdTitleDriverSetUnrecognizedPort). An
  * adapter plugged in before we loaded sits here, so we can re-enumerate it (no replug). */
@@ -117,6 +123,10 @@ void XaAddDevice(void *node);
 void XaRemoveDevice(void *node);
 long XaCloseDone(struct usbd_transfer *t, long status);
 u32 XaThread(void *context);
+u32 XaPowerDown(void);
+void XaPowerDownDpc(struct kdpc360 *dpc, void *context, void *arg1, void *arg2);
+long XaPowerDownOutDone(struct usbd_transfer *t, long status);
+void XaRemovePowerDownDpc(struct kdpc360 *dpc, void *context, void *arg1, void *arg2);
 /* a kernel call with nine arguments, the ninth placed where the 360 ABI reads it */
 long xa_kcall9(const u32 args[9], void *fn);
 
@@ -189,17 +199,27 @@ struct xa_status {
 	 * device: the next build resets it, Usbd calls our remove (on its DPC), and the
 	 * adapter re-enumerates into the new driver. State becomes XA_RELEASED, node stays. */
 	volatile u32 cmd_release;
+	volatile u32 cmd_power_off; /* xbdm writes the pad slot plus one */
 };
 
 __attribute__((used)) struct xa_status g_xa = {
 	.magic = 0x58413336 /* XA36 */,
-	.version = 1,
+	.version = 2,
 	.hold = 0, /* xa.py hold 1 turns it on */
 	.no_led = 0,
 };
 
 static struct usbd_class_driver g_driver;
 static struct kdpc360 g_link_dpc;
+static struct kdpc360 g_power_down_dpc;
+static struct kdpc360 g_remove_power_down_dpc;
+static bool g_power_down_available, g_power_down_installed;
+static volatile u32 g_power_down_removed;
+static struct xa_power_down g_power_down;
+static void *g_power_down_node;
+static int g_power_down_client;
+static struct xa_xfer g_power_down_out;
+static u8 g_power_down_buffer[GIP_POWER_OFF_BUFFER_SIZE] __attribute__((aligned(128)));
 static struct xa_usb g_usb;
 static struct xa_xfer g_close[4]; /* one per close step */
 static u32 g_close_step;
@@ -466,10 +486,12 @@ static void client_removed(struct xa_client *client)
 {
 	struct gip_client *gc = client->priv;
 
+	/* The shutdown DPC can preempt this thread on the same processor. */
+	client->priv = NULL;
+	BARRIER();
 	if (gc && gc->user)
 		pad_gone(gc);
 	gip_client_free(gc);
-	client->priv = NULL;
 }
 
 static void client_data(struct xa_client *client, const u8 *data, int len)
@@ -630,12 +652,129 @@ static void unlink_driver(void *arg)
 	BARRIER();
 }
 
+static u32 timebase_lower(void)
+{
+	u32 ticks;
+
+	__asm__ volatile("mftb %0" : "=r"(ticks));
+	return ticks;
+}
+
+/* Runs on Usbd's processor, which also owns client creation and teardown. */
+static void power_down_send_next(bool reserved)
+{
+	while (reserved && g_power_down_client < XA_DONGLE_MAX_CLIENTS && g_power_down_node == g_usb.node &&
+	       !g_usb.gone && !g_usb.broken && g_xa.state == XA_RUNNING &&
+	       g_power_down.cancelled != g_power_down.request) {
+		struct xa_client *client = g_dongle.clients[g_power_down_client++];
+		struct gip_client *gc = client ? client->priv : NULL;
+		struct xa_msg msg = { .head = g_power_down_buffer,
+				      .data = g_power_down_buffer + XA_MSG_HEADROOM,
+				      .size = sizeof(g_power_down_buffer) };
+		struct usbd_transfer *t = &g_power_down_out.c.t;
+
+		if (!gc || gip_prepare_power_off(gc, &msg))
+			continue;
+		t->endpoint = g_usb.bulk_out.c.t.endpoint;
+		t->saved_endpoint = t->endpoint;
+		t->callback = (void *)XaPowerDownOutDone;
+		t->buffer = msg.data;
+		t->length = msg.len;
+		t->flags = 1;
+		usbd.queue_async_transfer(g_power_down_node, &g_power_down_out);
+		return;
+	}
+	if (reserved)
+		xa_usb_out_release();
+	__atomic_store_n(&g_power_down.done, g_power_down.request, __ATOMIC_RELEASE);
+}
+
+BODY void XaPowerDownDpcC(struct kdpc360 *dpc, void *context, void *node, void *arg2)
+{
+	(void)dpc;
+	(void)context;
+	(void)arg2;
+	g_power_down_node = node;
+	g_power_down_client = 0;
+	xa_usb_out_reserve(power_down_send_next);
+}
+
+BODY long XaPowerDownOutDoneC(struct usbd_transfer *t, long status)
+{
+	(void)t;
+	if (status >= 0)
+		xa_power_down_radio_sent(&g_power_down, timebase_lower());
+	power_down_send_next(true);
+	return 0;
+}
+
+/* HAL calls XAM before the title callback and before parking the other processors. */
+BODY u32 XaPowerDownC(void)
+{
+	void *node = g_usb.node;
+	u8 processor;
+
+	__asm__ volatile("lbz %0,0x10c(13)" : "=r"(processor));
+	if (processor == 0 && node && g_xa.state == XA_RUNNING && !g_usb.gone && !g_usb.broken &&
+	    g_power_down.done == g_power_down.request) {
+		u32 start = timebase_lower();
+		u32 request = g_power_down.request + 1;
+
+		__atomic_store_n(&g_power_down.radio_until, 0, __ATOMIC_RELAXED);
+		g_power_down.request = request;
+		BARRIER();
+		if (ke_dpc.insert(&g_power_down_dpc, node, 0))
+			xa_power_down_wait(&g_power_down, start, timebase_lower);
+		else
+			__atomic_store_n(&g_power_down.done, request, __ATOMIC_RELEASE);
+	}
+	return ((u32 (*)(void))XAM_POWER_DOWN)();
+}
+
+BODY void XaRemovePowerDownDpcC(struct kdpc360 *dpc, void *context, void *arg1, void *arg2)
+{
+	(void)dpc;
+	(void)context;
+	(void)arg1;
+	(void)arg2;
+	__sync_bool_compare_and_swap((u32 *)K_XAM_POWER_DOWN_CALLBACK, (u32)XaPowerDown, XAM_POWER_DOWN);
+	BARRIER();
+	g_power_down_removed = 1;
+}
+
+static void claim_power_down_callback(void)
+{
+	const volatile u32 *xam = (const volatile u32 *)XAM_POWER_DOWN;
+
+	/* Chain only the stock XAM function, preserving HAL's callback result. */
+	if (g_power_down_available && *(volatile u32 *)K_XAM_POWER_DOWN_CALLBACK == XAM_POWER_DOWN &&
+	    xam[0] == 0x7D8802A6 && xam[1] == 0x9181FFF8 &&
+	    __sync_bool_compare_and_swap((u32 *)K_XAM_POWER_DOWN_CALLBACK, XAM_POWER_DOWN,
+					 (u32)XaPowerDown)) {
+		g_power_down_installed = true;
+		xa_log("xa: XAM power-down callback chained\n");
+	}
+}
+
+static bool remove_power_down_callback(void)
+{
+	if (!g_power_down_installed)
+		return true;
+	/* Serialize with the HAL callback on processor 0 before freeing our code. */
+	ke_dpc.insert(&g_remove_power_down_dpc, 0, 0);
+	for (unsigned int ms = 0; !g_power_down_removed && ms < 300; ms += 2)
+		xa_sleep_ms(2);
+	return g_power_down_removed != 0;
+}
+
 /* Tear down and unload ourselves so a new build can be loaded without a reboot. Runs on
  * the driver thread; XexUnloadImageAndExitThread frees the image and exits this thread
  * atomically. Order matters: stop touching the device, remove the hooks (quiesced),
  * unlink the class driver, release the adapter, then unload. */
 static void do_unload(void)
 {
+	bool power_down_removed = remove_power_down_callback();
+
 	xa_log("xa: unloading\n");
 	xa_usb_out_async(0);
 	g_usb.gone = 1; /* stop IN re-queue; in-flight transfers finish with done */
@@ -648,10 +787,14 @@ static void do_unload(void)
 	wait_ms(300);                /* let the reset cancel/complete our transfers */
 	if (!g_self)
 		XexGetModuleHandle(XA_NAME, &g_self);
-	if (pXexUnloadAndExit && g_self) {
+	if (power_down_removed && g_power_down.done == g_power_down.request && pXexUnloadAndExit && g_self) {
 		xa_log("xa: bye\n");
 		pXexUnloadAndExit(g_self); /* frees us and exits this thread; never returns */
 	}
+	if (!power_down_removed)
+		xa_log("xa: HAL callback removal timed out, keeping the image resident\n");
+	if (g_power_down.done != g_power_down.request)
+		xa_log("xa: a shutdown transfer is still pending, keeping the image resident\n");
 	xa_log("xa: cannot self-unload (handle %08x, fn %08x)\n", (u32)g_self, (u32)pXexUnloadAndExit);
 	for (;;)
 		wait_ms(1000);
@@ -663,6 +806,7 @@ static volatile int g_release; /* cmd_release seen: the main loop hands over */
  * driver thread at the top of its loop, after the radio is stopped; never returns. */
 static void do_release(void)
 {
+	remove_power_down_callback();
 	xa_log("xa: releasing the adapter (node %08x) to the next build\n", (u32)g_usb.node);
 	xa_xinput_release();         /* pads unbound in XAM, then the hooks removed */
 	xa_usbd_run(unlink_driver, NULL);
@@ -723,6 +867,21 @@ static void service_commands(void)
 		g_xa.cmd_pairing = 0;
 		if (g_xa.state == XA_RUNNING)
 			xa_dongle_set_pairing(&g_dongle, true);
+	}
+	if (g_xa.cmd_power_off) {
+		u32 slot = g_xa.cmd_power_off - 1;
+		int err = -XA_ENODEV;
+
+		g_xa.cmd_power_off = 0;
+		if (slot < ARRAY_SIZE(g_xa.pads) && g_xa.state == XA_RUNNING &&
+		    !g_usb.gone && !g_usb.broken && g_xa.pads[slot].connected) {
+			u32 wcid = g_xa.pads[slot].wcid;
+			struct xa_client *client = g_dongle.clients[wcid - 1];
+
+			if (client && client->priv)
+				err = gip_power_off(client->priv);
+		}
+		xa_log("pad %u: power-off request status %d\n", slot, err);
 	}
 	g_xa.heartbeat++;
 }
@@ -826,6 +985,7 @@ static void run_adapter(const u8 *fw, u32 fw_len)
 	xa_usb_out_async(1); /* steady state: never block the loop on an OUT */
 
 	while (!g_usb.gone && !g_usb.broken && !g_release) {
+		claim_power_down_callback();
 		drain_rx();
 		xa_dongle_poll(&g_dongle);
 		for (int i = 0; i < XA_DONGLE_MAX_CLIENTS; i++) {
@@ -1037,6 +1197,23 @@ static int check_code(u32 addr, u32 expected)
 	return 0;
 }
 
+static void init_power_down_callback(HANDLE krnl)
+{
+	void *p = NULL;
+	const volatile struct kdpc360 *hal_dpc = (const volatile struct kdpc360 *)K_POWER_DOWN_DPC;
+
+	XexGetProcedureAddress(krnl, ORD_HalRegisterXamPowerDownCallback, &p);
+	if ((u32)p != 0x80067A18 || ((const u32 *)p)[1] != 0x906B55D0 ||
+	    hal_dpc->type != 0x0013 || hal_dpc->target_processor != 1 ||
+	    (u32)hal_dpc->routine != 0x80069220 || ke_dpc.usbd_processor != DRIVER_PROCESSOR + 1)
+		return;
+	ke_dpc.initialize(&g_remove_power_down_dpc, (void *)XaRemovePowerDownDpc, 0);
+	g_remove_power_down_dpc.target_processor = hal_dpc->target_processor;
+	ke_dpc.initialize(&g_power_down_dpc, (void *)XaPowerDownDpc, 0);
+	g_power_down_dpc.target_processor = ke_dpc.usbd_processor;
+	g_power_down_available = true;
+}
+
 static void start(void)
 {
 	HANDLE krnl, thread;
@@ -1081,6 +1258,7 @@ static void start(void)
 
 	ke_dpc.usbd_processor = *(volatile u8 *)(K_USBD_TIMER_DPC + 3);
 	xa_usbd_calls_init();
+	init_power_down_callback(krnl);
 
 	xa_log("xa: starting\n");
 	ExCreateThread(&thread, THREAD_STACK, &tid, 0, (void *)XaThread, 0, THREAD_FLAGS);

@@ -49,6 +49,9 @@ GIP messages inside 802.11 QoS-data frames.
   transfer completion drains the ring too, so requests keep flowing when that processor is busy.
 - **Outgoing traffic** is a FIFO with one transfer in flight, chained from each completion.
   The thread only appends and never waits, and protocol packets are never dropped.
+- **Console shutdown** on stock 17559 XAM reserves the OUT endpoint after the FIFO drains.
+  Usbd's DPC sends one GIP power-off packet at a time. The HAL callback waits up to 100 ms
+  for USB and gives the adapter 50 ms from the last successful OUT to transmit over radio.
 - **Incoming traffic:** each IN completion copies its frame into a 128 KB ring and re-queues
   the transfer immediately, as xone resubmits its URBs; the driver thread drains the ring.
 - **An IN buffer must fit one EHCI transfer descriptor** (≤ 0x5000 bytes from its page start).

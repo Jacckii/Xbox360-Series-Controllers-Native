@@ -39,6 +39,10 @@
     NV64_THUNK XaCloseDone, XaCloseDoneC
     NV64_THUNK XaThread, XaThreadC
     NV64_THUNK XaCallDpc, XaCallDpcC
+    NV64_THUNK XaPowerDown, XaPowerDownC
+    NV64_THUNK XaPowerDownDpc, XaPowerDownDpcC
+    NV64_THUNK XaPowerDownOutDone, XaPowerDownOutDoneC
+    NV64_THUNK XaRemovePowerDownDpc, XaRemovePowerDownDpcC
 
 # XInput hooks (xinput_360.c): kernel and XAM jump here from the hooked functions
     NV64_THUNK XaReadStateHook, XaReadStateHookC
