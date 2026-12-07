@@ -393,7 +393,10 @@ static u16 out_fifo_len[OUT_FIFO];
 static volatile u32 out_head, out_tail; /* head: driver thread; tail: Usbd DPC */
 static volatile u32 out_inflight;       /* DPC-owned: a transfer is on the endpoint */
 static struct xa_usb *out_usb;
-volatile int xa_out_async;
+static volatile int xa_out_async;
+/* Stop accepting normal packets while draining the FIFO for the shutdown DPC. */
+static void (*volatile out_ready)(bool);
+static volatile bool out_reserved;
 
 /* submit the FIFO's tail entry on the one OUT endpoint; call only on Usbd's DPC */
 static void out_submit_tail(void)
@@ -401,10 +404,19 @@ static void out_submit_tail(void)
 	struct xa_xfer *x;
 	u32 i;
 
-	if (out_inflight || out_head == out_tail)
+	if (out_reserved || (xa_out_async && out_inflight))
 		return;
-	if (!out_usb || !out_usb->node || out_usb->gone || out_usb->broken)
+	if (!xa_out_async || out_head == out_tail || !out_usb || !out_usb->node ||
+	    out_usb->gone || out_usb->broken) {
+		void (*ready)(bool) = out_ready;
+
+		if (ready) {
+			out_reserved = xa_out_async && out_head == out_tail;
+			out_ready = NULL;
+			ready(out_reserved);
+		}
 		return;
+	}
 	i = out_tail % OUT_FIFO;
 	x = &out_usb->bulk_out;
 	x->c.t.buffer = out_fifo_buf[i];
@@ -435,11 +447,28 @@ static void out_kick(void *arg) /* CALL_RUN on the DPC: start the FIFO if idle *
 	out_submit_tail();
 }
 
+void xa_usb_out_reserve(void (*ready)(bool))
+{
+	out_ready = ready;
+	out_submit_tail();
+}
+
+void xa_usb_out_release(void)
+{
+	out_reserved = false;
+	out_submit_tail();
+}
+
 void xa_usb_out_async(int on)
 {
+	if (!on)
+		xa_out_async = 0;
 	out_head = out_tail = out_inflight = 0;
 	BARRIER();
-	xa_out_async = on;
+	if (on)
+		xa_out_async = 1;
+	else if (out_ready)
+		xa_usbd_run(out_kick, NULL);
 }
 
 int xa_usb_bulk_out(struct xa_usb *usb, u8 ep, const void *data, int len)
@@ -449,6 +478,8 @@ int xa_usb_bulk_out(struct xa_usb *usb, u8 ep, const void *data, int len)
 
 	(void)ep; /* the adapter has one OUT endpoint in use, opened at AddDevice */
 
+	if (out_ready || out_reserved)
+		return -XA_ENODEV;
 	if (xa_out_async) {
 		u32 i;
 

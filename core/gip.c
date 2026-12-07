@@ -149,6 +149,13 @@ static int decode_header(struct gip_header *hdr, const u8 *data, int len)
 
 /* ---- sending -------------------------------------------------------------------- */
 
+static void assign_sequence(struct gip_client *gc, struct gip_header *hdr)
+{
+	/* The shutdown DPC can interrupt sequence allocation on the driver thread. */
+	while (!hdr->sequence)
+		hdr->sequence = __atomic_fetch_add(&gc->sequence, 1, __ATOMIC_RELAXED);
+}
+
 static int send_simple(struct gip_client *gc, struct gip_header *hdr, const u8 *data)
 {
 	u8 buf[16 + GIP_PKT_MAX_LENGTH];
@@ -157,10 +164,7 @@ static int send_simple(struct gip_client *gc, struct gip_header *hdr, const u8 *
 	if (hdr_len + hdr->packet_length > sizeof(buf))
 		return -XA_ENOSPC;
 
-	/* sequence numbers are never zero */
-	while (!hdr->sequence)
-		hdr->sequence = gc->sequence++;
-
+	assign_sequence(gc, hdr);
 	encode_header(hdr, buf);
 	if (data && hdr->packet_length)
 		memcpy(buf + hdr_len, data, hdr->packet_length);
@@ -643,6 +647,31 @@ static int handle_status(struct gip_client *gc, const u8 *data, u32 len)
 
 #define GIP_GP_RUMBLE_DELAY_MS 10
 #define GIP_GP_RUMBLE_MAX 100
+
+static const u8 power_off = 0x04;
+
+int gip_power_off(struct gip_client *gc)
+{
+	if (!gc->auth.done)
+		return -XA_ENODEV;
+	return send_cmd(gc, GIP_CMD_POWER, GIP_OPT_INTERNAL, &power_off, sizeof(power_off));
+}
+
+int gip_prepare_power_off(struct gip_client *gc, struct xa_msg *msg)
+{
+	struct gip_header hdr = { .command = GIP_CMD_POWER, .options = GIP_OPT_INTERNAL,
+				  .packet_length = sizeof(power_off) };
+	u8 packet[5];
+
+	if (!gc->auth.done)
+		return -XA_ENODEV;
+	assign_sequence(gc, &hdr);
+	encode_header(&hdr, packet);
+	packet[4] = power_off;
+	xa_dongle_frame(msg, gc->xc, packet, sizeof(packet), XA_DONGLE_QUEUE_DATA);
+	xa_mt_prep_command(msg, 0);
+	return 0;
+}
 
 void gip_set_rumble(struct gip_client *gc, u8 left, u8 right, u8 trigger_left,
 		    u8 trigger_right)

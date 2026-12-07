@@ -251,17 +251,12 @@ int xa_dongle_set_key(struct xa_client *client, const u8 *key, int len)
 
 /* ---- transmit ------------------------------------------------------------------- */
 
-int xa_dongle_send(struct xa_client *client, const u8 *data, int len,
-		   enum xa_dongle_queue queue)
+void xa_dongle_frame(struct xa_msg *msg, struct xa_client *client, const u8 *data, int len,
+		     enum xa_dongle_queue queue)
 {
 	struct xa_dongle *dongle = client->dongle;
-	struct xa_msg *msg = xa_msg_alloc(len);
 	u16 fc;
 	u8 *p;
-	int err;
-
-	if (!msg)
-		return -XA_ENOMEM;
 
 	memcpy(xa_msg_put(msg, len), data, len);
 
@@ -290,9 +285,17 @@ int xa_dongle_send(struct xa_client *client, const u8 *data, int len,
 	memset(p, 0, 8);
 	p[2] = queue;
 	p[3] = client->wcid - 1;
+}
 
-	err = xa_mt_send_command(&dongle->mt, msg, 0);
-	return err;
+int xa_dongle_send(struct xa_client *client, const u8 *data, int len,
+		   enum xa_dongle_queue queue)
+{
+	struct xa_msg *msg = xa_msg_alloc(len);
+
+	if (!msg)
+		return -XA_ENOMEM;
+	xa_dongle_frame(msg, client, data, len, queue);
+	return xa_mt_send_command(&client->dongle->mt, msg, 0);
 }
 
 /* ---- receive -------------------------------------------------------------------- */

@@ -15,6 +15,7 @@
   xa.py status              one status dump
   xa.py reclaim             re-enumerate the adapter held by the xa_m3 probe, so xa gets it
   xa.py pair                turn pairing on
+  xa.py poweroff-pad SLOT   test a GIP power-off request for pad slot 0..3 (status block v2)
   xa.py unload              tear down and unload the plugin (then reload without a reboot)
   xa.py hold 0|1            debug: hold a USB removal before each step (off at load)
   xa.py step                debug: run the next held removal step
@@ -38,6 +39,7 @@ STATES = {1: "started", 2: "resolve failed", 3: "kernel code mismatch", 4: "wait
           9: "running", 10: "adapter removed", 11: "failed", 12: "firmware file missing",
           13: "released to the next build"}
 OFF_RESET_NODE, OFF_RELEASE = 68, 224  # struct xa_status offsets (xa_plugin.c)
+OFF_POWER_OFF = 228
 BUTTONS = [(1 << 2, "Menu"), (1 << 3, "View"), (1 << 4, "A"), (1 << 5, "B"), (1 << 6, "X"),
            (1 << 7, "Y"), (1 << 8, "Up"), (1 << 9, "Down"), (1 << 10, "Left"), (1 << 11, "Right"),
            (1 << 12, "LB"), (1 << 13, "RB"), (1 << 14, "LS"), (1 << 15, "RS")]
@@ -307,6 +309,18 @@ def main():
         print(Xbdm().setu32(status_addr() + 68, w[2]))
     elif step == "pair":
         print(Xbdm().setu32(status_addr() + 72, 1))
+    elif step == "poweroff-pad":
+        if len(sys.argv) != 3 or sys.argv[2] not in ("0", "1", "2", "3"):
+            raise SystemExit("usage: xa.py poweroff-pad SLOT (0..3)")
+        addr = status_addr()
+        x = Xbdm()
+        header = x.u32s(addr, 3)
+        if not header or header[:2] != (0x58413336, 2) or header[2] != 9:
+            raise SystemExit("a running plugin with status block v2 is required")
+        reply = x.setu32(addr + OFF_POWER_OFF, int(sys.argv[2]) + 1)
+        if not reply.startswith("200"):
+            raise SystemExit(reply)
+        print("Power-off requested. Check the controller and xa.py status.")
     elif step == "unload":
         print(Xbdm().setu32(status_addr() + 220, 1))  # tear down and self-unload (no reboot)
     elif step == "hold":

@@ -74,6 +74,8 @@ void xa_dongle_rx(struct xa_dongle *dongle, const u8 *data, int len);
 void xa_dongle_poll(struct xa_dongle *dongle);
 
 int xa_dongle_set_pairing(struct xa_dongle *dongle, bool enable);
+void xa_dongle_frame(struct xa_msg *msg, struct xa_client *client, const u8 *data, int len,
+		     enum xa_dongle_queue queue);
 int xa_dongle_send(struct xa_client *client, const u8 *data, int len,
 		   enum xa_dongle_queue queue);
 int xa_dongle_set_key(struct xa_client *client, const u8 *key, int len);
